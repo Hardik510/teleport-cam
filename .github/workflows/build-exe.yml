@@ -1,4 +1,4 @@
-name: Build Windows app
+name: Build Windows and Mac apps
 
 on:
   push:
@@ -9,7 +9,7 @@ permissions:
   contents: write
 
 jobs:
-  build:
+  windows:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v5
@@ -29,12 +29,42 @@ jobs:
           if ($p.ExitCode -ne 0) { throw "Self-test failed with exit code $($p.ExitCode)" }
       - uses: actions/upload-artifact@v5
         with:
-          name: TeleportCam
+          name: windows
           path: dist/TeleportCam.exe
+
+  mac:
+    runs-on: macos-14   # Apple Silicon (M1/M2/M3/M4)
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: pip install -r requirements.txt pyinstaller pillow
+      - name: Package TeleportCam.app
+        run: pyinstaller TeleportCam-mac.spec --noconfirm
+      - name: Check the packaged app works
+        run: dist/TeleportCam.app/Contents/MacOS/TeleportCam --selftest
+      - name: Zip the app
+        run: cd dist && ditto -c -k --sequesterRsrc --keepParent TeleportCam.app TeleportCam-Mac.zip
+      - uses: actions/upload-artifact@v5
+        with:
+          name: mac
+          path: dist/TeleportCam-Mac.zip
+
+  release:
+    needs: [windows, mac]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          path: out
       - name: Publish as the "latest" release
-        shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          gh release delete latest --yes --cleanup-tag 2>$null
-          gh release create latest dist/TeleportCam.exe --title "Teleport Cam (latest)" --notes "Download TeleportCam.exe below. Install OBS Studio once first (it provides the virtual camera)."
+          gh release delete latest --yes --cleanup-tag || true
+          gh release create latest out/windows/TeleportCam.exe out/mac/TeleportCam-Mac.zip \
+            --title "Teleport Cam (latest)" \
+            --notes "Windows: download TeleportCam.exe. Mac (Apple Silicon): download TeleportCam-Mac.zip. Install OBS Studio first; see the README for setup."

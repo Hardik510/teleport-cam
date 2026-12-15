@@ -31,7 +31,13 @@ W, H, FPS = 1280, 720, 30
 EFFECT_SECONDS = 0.75
 LEARN_EVERY = 6          # learn the empty room every N frames while visible
 PREVIEW_SIZE = (960, 540)
-CONFIG = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "TeleportCam", "config.json")
+if sys.platform == "win32":
+    _DATA = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "TeleportCam")
+elif sys.platform == "darwin":
+    _DATA = os.path.expanduser("~/Library/Application Support/TeleportCam")
+else:
+    _DATA = os.path.expanduser("~/.teleportcam")
+CONFIG = os.path.join(_DATA, "config.json")
 
 
 def load_config():
@@ -52,7 +58,7 @@ def save_config(cfg):
 
 
 def open_camera(index):
-    backend = cv2.CAP_DSHOW if sys.platform == "win32" else cv2.CAP_ANY
+    backend = {"win32": cv2.CAP_DSHOW, "darwin": cv2.CAP_AVFOUNDATION}.get(sys.platform, cv2.CAP_ANY)
     cap = cv2.VideoCapture(index, backend)
     if not cap.isOpened():
         return None
@@ -287,7 +293,9 @@ def main():
             text, col = labels[state]
             hint = f"T: teleport  SPACE: re-capture room  C: next webcam  Q: quit   |  camera {camera.fps:.0f} fps, output {out_fps:.0f} fps"
             if vcam is None:
-                text, col = "Virtual camera not available: install OBS Studio (free), then restart", (90, 90, 255)
+                text, col = ("Virtual camera not available: install OBS Studio, start its Virtual Camera once, then restart"
+                             if sys.platform == "darwin" else
+                             "Virtual camera not available: install OBS Studio (free), then restart"), (90, 90, 255)
                 hint = f"Details: {vcam_err[:90]}" if vcam_err else hint
             preview = draw_status(out, text, hint, col)
             if gestures.hit:
@@ -367,6 +375,10 @@ def report_crash(exc):
     if sys.platform == "win32":
         import ctypes
         ctypes.windll.user32.MessageBoxW(0, f"Teleport Cam stopped:\n{exc}\n\nDetails saved in {log_dir}\\error.log", APP, 0x10)
+    elif sys.platform == "darwin":
+        import subprocess
+        msg = f"Teleport Cam stopped: {exc}. Details saved in {log_dir}/error.log".replace('"', "'")
+        subprocess.run(["osascript", "-e", f'display alert "Teleport Cam" message "{msg}" as critical'], check=False)
     else:
         raise exc
 
