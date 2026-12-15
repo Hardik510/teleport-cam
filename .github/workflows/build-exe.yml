@@ -34,6 +34,7 @@ jobs:
 
   mac:
     strategy:
+      fail-fast: false
       matrix:
         include:
           - runner: macos-14        # Apple Silicon (M1/M2/M3/M4)
@@ -61,6 +62,8 @@ jobs:
 
   release:
     needs: [windows, mac]
+    # Publish whatever built successfully, even if one Mac build had a problem.
+    if: ${{ always() && needs.windows.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v5
@@ -72,6 +75,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           gh release delete latest --yes --cleanup-tag || true
-          gh release create latest out/windows/TeleportCam.exe out/mac-AppleSilicon/TeleportCam-Mac-AppleSilicon.zip out/mac-Intel/TeleportCam-Mac-Intel.zip \
+          files=$(ls out/windows/TeleportCam.exe out/mac-*/TeleportCam-Mac-*.zip 2>/dev/null)
+          gh release create latest $files \
             --title "Teleport Cam (latest)" \
             --notes "Windows: TeleportCam.exe. Mac: TeleportCam-Mac-Intel.zip (Intel, macOS 13+) or TeleportCam-Mac-AppleSilicon.zip (M1-M4). Install OBS Studio first; see the README for setup."
