@@ -8,6 +8,11 @@ on:
 permissions:
   contents: write
 
+# A newer push cancels an older build that is still running.
+concurrency:
+  group: build
+  cancel-in-progress: true
+
 jobs:
   windows:
     runs-on: windows-latest
@@ -38,7 +43,8 @@ jobs:
     steps:
       - uses: actions/download-artifact@v5
         with:
-          path: out
+          name: windows
+          path: out/windows
       - name: Publish as the "latest" release
         env:
           GH_TOKEN: ${{ github.token }}
