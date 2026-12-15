@@ -9,10 +9,15 @@ Keys in the preview window:
   SPACE  re-capture the empty room (step out of frame first)
   C      switch to the next webcam
   Q/Esc  quit
+
+Speed: the webcam is read on its own thread (always the newest frame, no
+backlog), gestures are checked on another thread, and the body mask is only
+computed when it is needed.
 """
 import json
 import os
 import sys
+import threading
 import time
 
 import cv2
@@ -24,6 +29,8 @@ from effects import Segmenter, Background, teleport_frame
 APP = "Teleport Cam"
 W, H, FPS = 1280, 720, 30
 EFFECT_SECONDS = 0.75
+LEARN_EVERY = 6          # learn the empty room every N frames while visible
+PREVIEW_SIZE = (960, 540)
 CONFIG = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "TeleportCam", "config.json")
 
 
@@ -49,14 +56,104 @@ def open_camera(index):
     cap = cv2.VideoCapture(index, backend)
     if not cap.isOpened():
         return None
+    # Many webcams only reach 30 fps at 720p in MJPG format on Windows.
+    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
     cap.set(cv2.CAP_PROP_FRAME_WIDTH, W)
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, H)
     cap.set(cv2.CAP_PROP_FPS, FPS)
+    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
     ok, frame = cap.read()
     if not ok or frame is None:
         cap.release()
         return None
     return cap
+
+
+class CameraThread:
+    """Reads the webcam continuously and keeps only the newest frame."""
+
+    def __init__(self, cap):
+        self.cap = cap
+        self.frame = None
+        self.seq = 0
+        self.cond = threading.Condition()
+        self.running = True
+        self.fps = 0.0
+        self.t = threading.Thread(target=self._run, daemon=True)
+        self.t.start()
+
+    def _run(self):
+        last = time.time()
+        while self.running:
+            ok, f = self.cap.read()
+            if not ok or f is None:
+                time.sleep(0.01)
+                continue
+            now = time.time()
+            self.fps = 0.9 * self.fps + 0.1 * (1.0 / max(1e-3, now - last))
+            last = now
+            with self.cond:
+                self.frame = f
+                self.seq += 1
+                self.cond.notify_all()
+
+    def read(self, last_seq):
+        """Wait for a frame newer than last_seq; returns (frame, seq)."""
+        with self.cond:
+            self.cond.wait_for(lambda: self.seq != last_seq or not self.running, timeout=1.0)
+            return self.frame, self.seq
+
+    def stop(self):
+        self.running = False
+        self.t.join(timeout=2)
+        self.cap.release()
+
+
+class GestureThread:
+    """Runs hand/face tracking on the newest frame without slowing the video."""
+
+    def __init__(self):
+        self.detector = GestureDetector()
+        self.frame = None
+        self.fired = False
+        self.hit = False
+        self.enabled = True
+        self.lock = threading.Lock()
+        self.new = threading.Event()
+        self.running = True
+        self.t = threading.Thread(target=self._run, daemon=True)
+        self.t.start()
+
+    def submit(self, frame):
+        with self.lock:
+            self.frame = frame
+        self.new.set()
+
+    def take_fired(self):
+        with self.lock:
+            f, self.fired = self.fired, False
+        return f
+
+    def _run(self):
+        while self.running:
+            if not self.new.wait(timeout=0.5):
+                continue
+            self.new.clear()
+            with self.lock:
+                frame = self.frame
+            if frame is None or not self.enabled:
+                continue
+            fired = self.detector.process(frame)
+            self.hit = bool(self.detector.debug.get("hit"))
+            if fired:
+                with self.lock:
+                    self.fired = True
+
+    def stop(self):
+        self.running = False
+        self.new.set()
+        self.t.join(timeout=2)
+        self.detector.close()
 
 
 def open_virtual_camera():
@@ -81,19 +178,20 @@ def message_screen(lines, color=(255, 255, 255)):
 
 
 def draw_status(img, text, sub=None, color=(80, 220, 120)):
-    """Status bar on the preview only (never sent to the meeting)."""
-    out = img.copy()
-    cv2.rectangle(out, (0, 0), (W, 64 if sub else 44), (0, 0, 0), -1)
-    cv2.putText(out, text, (16, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.8, color, 2, cv2.LINE_AA)
+    """Status bar on the (smaller) preview only, never sent to the meeting."""
+    out = cv2.resize(img, PREVIEW_SIZE, interpolation=cv2.INTER_AREA)
+    pw = PREVIEW_SIZE[0]
+    cv2.rectangle(out, (0, 0), (pw, 56 if sub else 38), (0, 0, 0), -1)
+    cv2.putText(out, text, (12, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.62, color, 2, cv2.LINE_AA)
     if sub:
-        cv2.putText(out, sub, (16, 56), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (200, 200, 200), 1, cv2.LINE_AA)
+        cv2.putText(out, sub, (12, 48), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (200, 200, 200), 1, cv2.LINE_AA)
     return out
 
 
 def main():
     cfg = load_config()
     cv2.namedWindow(APP, cv2.WINDOW_NORMAL)
-    cv2.resizeWindow(APP, 960, 540)
+    cv2.resizeWindow(APP, *PREVIEW_SIZE)
 
     cam_index = int(cfg.get("camera", 0))
     cap = open_camera(cam_index)
@@ -108,9 +206,9 @@ def main():
         cv2.waitKey(0)
         return
 
+    camera = CameraThread(cap)
+    gestures = GestureThread()
     vcam, vcam_err = open_virtual_camera()
-
-    detector = GestureDetector()
     segmenter = Segmenter()
     bg = Background()
     rng = np.random.default_rng()
@@ -120,29 +218,37 @@ def main():
     capture_start = time.time()
     capture_frames = []
     effect_start = 0.0
+    seq = 0
+    n = 0
+    out_fps, last_t = 0.0, time.time()
+    full_mask = small_mask = None
 
     while True:
-        ok, frame = cap.read()
-        if not ok or frame is None:
-            time.sleep(0.05)
+        frame, seq = camera.read(seq)
+        if frame is None:
             continue
         if frame.shape[1] != W or frame.shape[0] != H:
             frame = cv2.resize(frame, (W, H))
-
+        n += 1
         now = time.time()
-        mask = segmenter.mask(frame)
-        fired = detector.process(frame) if state in ("visible", "gone") else False
+
+        gestures.enabled = state in ("visible", "gone")
+        gestures.submit(frame)
+        fired = gestures.take_fired() if gestures.enabled else False
+
+        # The body mask is only needed while vanishing/vanished, or now and then to learn the room.
+        need_mask = state in ("out", "gone", "in") or (state == "visible" and n % LEARN_EVERY == 0)
+        if need_mask:
+            full_mask, small_mask = segmenter.mask(frame)
 
         if state == "capture":
-            t = now - capture_start
-            left = 5 - t
+            left = 5 - (now - capture_start)
+            out = frame
             if left > 3:
-                out = frame
                 preview = draw_status(frame, f"Step out of the picture: capturing the empty room in {int(left - 2)}...",
                                       "Press S to skip (it will learn the room as you move)", (0, 200, 255))
             elif left > 0:
                 capture_frames.append(frame.copy())
-                out = frame
                 preview = draw_status(frame, "Capturing the empty room... stay out of the picture", None, (0, 200, 255))
             else:
                 if capture_frames:
@@ -152,22 +258,23 @@ def main():
                 continue
         else:
             if state == "visible":
-                bg.update(frame, mask)
+                if need_mask:
+                    bg.update(frame, small_mask)
                 out = frame
                 if fired:
                     state, effect_start = "out", now
             elif state == "out":
                 p = min(1.0, (now - effect_start) / EFFECT_SECONDS)
-                out = teleport_frame(frame, mask, bg.fill(frame, mask), p, rng)
+                out = teleport_frame(frame, full_mask, bg.fill(frame, small_mask), p, rng)
                 if p >= 1.0:
                     state = "gone"
             elif state == "gone":
-                out = bg.fill(frame, mask)
+                out = bg.fill(frame, small_mask)
                 if fired:
                     state, effect_start = "in", now
             elif state == "in":
                 p = 1.0 - min(1.0, (now - effect_start) / EFFECT_SECONDS)
-                out = teleport_frame(frame, mask, bg.fill(frame, mask), p, rng)
+                out = teleport_frame(frame, full_mask, bg.fill(frame, small_mask), p, rng)
                 if p <= 0.0:
                     state = "visible"
 
@@ -178,21 +285,23 @@ def main():
                 "in": ("Coming back...", (255, 220, 120)),
             }
             text, col = labels[state]
-            hint = "T: teleport   SPACE: re-capture room   C: next webcam   Q: quit"
+            hint = f"T: teleport  SPACE: re-capture room  C: next webcam  Q: quit   |  camera {camera.fps:.0f} fps, output {out_fps:.0f} fps"
             if vcam is None:
                 text, col = "Virtual camera not available: install OBS Studio (free), then restart", (90, 90, 255)
                 hint = f"Details: {vcam_err[:90]}" if vcam_err else hint
-            elif not bg.has_full_room() and state == "visible":
-                hint = "Tip: press SPACE and step out for 3 s for a perfect empty room. " + "T/C/Q keys"
             preview = draw_status(out, text, hint, col)
-            if detector.debug.get("hit"):
-                cv2.circle(preview, (W - 30, 22), 10, (80, 220, 255), -1, cv2.LINE_AA)
+            if gestures.hit:
+                cv2.circle(preview, (PREVIEW_SIZE[0] - 24, 19), 9, (80, 220, 255), -1, cv2.LINE_AA)
 
         if vcam is not None:
             try:
                 vcam.send(out)
             except Exception:
                 pass
+
+        t = time.time()
+        out_fps = 0.9 * out_fps + 0.1 * (1.0 / max(1e-3, t - last_t))
+        last_t = t
 
         cv2.imshow(APP, preview)
         key = cv2.waitKey(1) & 0xFF
@@ -207,6 +316,7 @@ def main():
             state, capture_start, capture_frames = "capture", time.time(), []
         elif key in (ord("t"), ord("T")):
             if state == "visible":
+                full_mask, small_mask = segmenter.mask(frame)
                 state, effect_start = "out", now
             elif state == "gone":
                 state, effect_start = "in", now
@@ -215,19 +325,18 @@ def main():
                 nxt = (cam_index + step) % 6
                 new = open_camera(nxt)
                 if new is not None:
-                    cap.release()
-                    cap, cam_index = new, nxt
+                    camera.stop()
+                    camera, cam_index, seq = CameraThread(new), nxt, 0
                     cfg["camera"] = cam_index
                     save_config(cfg)
                     bg = Background()
                     state = "visible"
                     break
 
-
-    cap.release()
+    camera.stop()
+    gestures.stop()
     if vcam is not None:
         vcam.close()
-    detector.close()
     segmenter.close()
     cv2.destroyAllWindows()
 
@@ -237,10 +346,10 @@ def selftest():
     frame = np.full((H, W, 3), 120, np.uint8)
     cv2.circle(frame, (640, 300), 120, (60, 80, 160), -1)
     det, seg, bg = GestureDetector(), Segmenter(), Background()
-    m = seg.mask(frame)
+    full, small = seg.mask(frame)
     det.process(frame)
-    bg.update(frame, m)
-    out = teleport_frame(frame, m, bg.fill(frame, m), 0.5, np.random.default_rng(0))
+    bg.update(frame, small)
+    out = teleport_frame(frame, full, bg.fill(frame, small), 0.5, np.random.default_rng(0))
     assert out.shape == frame.shape
     det.close(); seg.close()
     print("SELFTEST OK")
