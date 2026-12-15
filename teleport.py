@@ -222,7 +222,7 @@ def main():
     # States: capture -> visible <-> out/gone/in
     state = "capture"
     capture_start = time.time()
-    capture_frames = []
+    bg.begin_capture()
     effect_start = 0.0
     seq = 0
     n = 0
@@ -243,25 +243,30 @@ def main():
         fired = gestures.take_fired() if gestures.enabled else False
 
         # The body mask is only needed while vanishing/vanished, or now and then to learn the room.
-        need_mask = state in ("out", "gone", "in") or (state == "visible" and n % LEARN_EVERY == 0)
+        need_mask = state in ("capture", "out", "gone", "in") or (state == "visible" and n % LEARN_EVERY == 0)
         if need_mask:
             full_mask, small_mask = segmenter.mask(frame)
 
         if state == "capture":
-            left = 5 - (now - capture_start)
+            t = now - capture_start
             out = frame
-            if left > 3:
-                preview = draw_status(frame, f"Step out of the picture: capturing the empty room in {int(left - 2)}...",
-                                      "Press S to skip (it will learn the room as you move)", (0, 200, 255))
-            elif left > 0:
-                capture_frames.append(frame.copy())
-                preview = draw_status(frame, "Capturing the empty room... stay out of the picture", None, (0, 200, 255))
+            if t < 3:
+                preview = draw_status(frame, f"Step out of the picture: capturing the empty room in {3 - int(t)}...",
+                                      "Press S to skip (not recommended)", (0, 200, 255))
             else:
-                if capture_frames:
-                    bg.capture(capture_frames[-40:])
-                capture_frames = []
-                state = "visible"
-                continue
+                # Only the parts of the picture where you are NOT visible are used.
+                bg.add_capture_frame(frame, small_mask)
+                cov = bg.capture_coverage()
+                visible = float(small_mask.mean()) > 0.01
+                if visible:
+                    msg = f"I can still see you: step fully out of the picture   (room captured {cov * 100:.0f}%)"
+                else:
+                    msg = f"Capturing the empty room... {cov * 100:.0f}%"
+                preview = draw_status(frame, msg, "Press S to finish now", (0, 200, 255))
+                if (cov >= 0.995 and t > 4.5) or t > 15:
+                    bg.finish_capture()
+                    state = "visible"
+                    continue
         else:
             if state == "visible":
                 if need_mask:
@@ -291,7 +296,8 @@ def main():
                 "in": ("Coming back...", (255, 220, 120)),
             }
             text, col = labels[state]
-            hint = f"T: teleport  SPACE: re-capture room  C: next webcam  Q: quit   |  camera {camera.fps:.0f} fps, output {out_fps:.0f} fps"
+            room = "room: captured" if bg.captured else f"room: {bg.coverage() * 100:.0f}% known (press SPACE + step out for a clean room)"
+            hint = f"T: teleport  SPACE: re-capture  C: webcam  Q: quit  |  {room}  |  cam {camera.fps:.0f} / out {out_fps:.0f} fps"
             if vcam is None:
                 text, col = ("Virtual camera not available: install OBS Studio, start its Virtual Camera once, then restart"
                              if sys.platform == "darwin" else
@@ -318,10 +324,11 @@ def main():
         if cv2.getWindowProperty(APP, cv2.WND_PROP_VISIBLE) < 1:
             break
         if key in (ord("s"), ord("S")) and state == "capture":
-            capture_frames = []
+            bg.finish_capture()
             state = "visible"
         elif key == ord(" "):
-            state, capture_start, capture_frames = "capture", time.time(), []
+            state, capture_start = "capture", time.time()
+            bg.begin_capture()
         elif key in (ord("t"), ord("T")):
             if state == "visible":
                 full_mask, small_mask = segmenter.mask(frame)
