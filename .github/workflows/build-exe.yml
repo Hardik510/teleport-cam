@@ -1,0 +1,40 @@
+name: Build Windows app
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: pip install -r requirements.txt pyinstaller==6.16.0
+      - name: Package TeleportCam.exe
+        run: >
+          pyinstaller teleport.py --name TeleportCam --onefile --noconsole --icon icon.ico
+          --collect-all mediapipe --hidden-import pyvirtualcam --collect-binaries pyvirtualcam --noconfirm
+      - name: Check the packaged app works
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath dist\TeleportCam.exe -ArgumentList "--selftest" -Wait -PassThru -NoNewWindow
+          if ($p.ExitCode -ne 0) { throw "Self-test failed with exit code $($p.ExitCode)" }
+      - uses: actions/upload-artifact@v5
+        with:
+          name: TeleportCam
+          path: dist/TeleportCam.exe
+      - name: Publish as the "latest" release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete latest --yes --cleanup-tag 2>$null
+          gh release create latest dist/TeleportCam.exe --title "Teleport Cam (latest)" --notes "Download TeleportCam.exe below. Install OBS Studio once first (it provides the virtual camera)."
