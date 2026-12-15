@@ -33,7 +33,14 @@ jobs:
           path: dist/TeleportCam.exe
 
   mac:
-    runs-on: macos-14   # Apple Silicon (M1/M2/M3/M4)
+    strategy:
+      matrix:
+        include:
+          - runner: macos-14        # Apple Silicon (M1/M2/M3/M4)
+            name: AppleSilicon
+          - runner: macos-15-intel  # Intel Macs
+            name: Intel
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
@@ -46,11 +53,11 @@ jobs:
       - name: Check the packaged app works
         run: dist/TeleportCam.app/Contents/MacOS/TeleportCam --selftest
       - name: Zip the app
-        run: cd dist && ditto -c -k --sequesterRsrc --keepParent TeleportCam.app TeleportCam-Mac.zip
+        run: cd dist && ditto -c -k --sequesterRsrc --keepParent TeleportCam.app TeleportCam-Mac-${{ matrix.name }}.zip
       - uses: actions/upload-artifact@v5
         with:
-          name: mac
-          path: dist/TeleportCam-Mac.zip
+          name: mac-${{ matrix.name }}
+          path: dist/TeleportCam-Mac-${{ matrix.name }}.zip
 
   release:
     needs: [windows, mac]
@@ -65,6 +72,6 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           gh release delete latest --yes --cleanup-tag || true
-          gh release create latest out/windows/TeleportCam.exe out/mac/TeleportCam-Mac.zip \
+          gh release create latest out/windows/TeleportCam.exe out/mac-AppleSilicon/TeleportCam-Mac-AppleSilicon.zip out/mac-Intel/TeleportCam-Mac-Intel.zip \
             --title "Teleport Cam (latest)" \
-            --notes "Windows: download TeleportCam.exe. Mac (Apple Silicon): download TeleportCam-Mac.zip. Install OBS Studio first; see the README for setup."
+            --notes "Windows: TeleportCam.exe. Mac: TeleportCam-Mac-Intel.zip (Intel, macOS 13+) or TeleportCam-Mac-AppleSilicon.zip (M1-M4). Install OBS Studio first; see the README for setup."

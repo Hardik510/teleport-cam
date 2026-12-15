@@ -19,6 +19,6 @@ app = BUNDLE(
         "CFBundleDisplayName": "Teleport Cam",
         "NSCameraUsageDescription": "Teleport Cam uses your webcam to show you in video calls and to detect the teleport gesture.",
         "NSHighResolutionCapable": True,
-        "LSMinimumSystemVersion": "12.0",
+        "LSMinimumSystemVersion": "13.0",
     },
 )
