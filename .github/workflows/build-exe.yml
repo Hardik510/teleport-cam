@@ -1,4 +1,4 @@
-name: Build Windows and Mac apps
+name: Build Windows app
 
 on:
   push:
@@ -32,38 +32,8 @@ jobs:
           name: windows
           path: dist/TeleportCam.exe
 
-  mac:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: macos-14        # Apple Silicon (M1/M2/M3/M4)
-            name: AppleSilicon
-          - runner: macos-15-intel  # Intel Macs
-            name: Intel
-    runs-on: ${{ matrix.runner }}
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.11"
-          cache: pip
-      - run: pip install -r requirements.txt pyinstaller pillow
-      - name: Package TeleportCam.app
-        run: pyinstaller TeleportCam-mac.spec --noconfirm
-      - name: Check the packaged app works
-        run: dist/TeleportCam.app/Contents/MacOS/TeleportCam --selftest
-      - name: Zip the app
-        run: cd dist && ditto -c -k --sequesterRsrc --keepParent TeleportCam.app TeleportCam-Mac-${{ matrix.name }}.zip
-      - uses: actions/upload-artifact@v5
-        with:
-          name: mac-${{ matrix.name }}
-          path: dist/TeleportCam-Mac-${{ matrix.name }}.zip
-
   release:
-    needs: [windows, mac]
-    # Publish whatever built successfully, even if one Mac build had a problem.
-    if: ${{ always() && needs.windows.result == 'success' }}
+    needs: [windows]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v5
@@ -75,7 +45,6 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           gh release delete latest --yes --cleanup-tag || true
-          files=$(ls out/windows/TeleportCam.exe out/mac-*/TeleportCam-Mac-*.zip 2>/dev/null)
-          gh release create latest $files \
+          gh release create latest out/windows/TeleportCam.exe \
             --title "Teleport Cam (latest)" \
-            --notes "Windows: TeleportCam.exe. Mac: TeleportCam-Mac-Intel.zip (Intel, macOS 13+) or TeleportCam-Mac-AppleSilicon.zip (M1-M4). Install OBS Studio first; see the README for setup."
+            --notes "Download TeleportCam.exe below. Install OBS Studio first; see the README for setup."
